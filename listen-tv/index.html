@@ -1,0 +1,205 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Listen</title>
+<!--
+  What the TV shows while the phone is casting. Google Cast opens this page on
+  the TV; the phone sends each song and its words (TvMessage.kt) and the TV
+  plays the music itself. The page holds no address, password or lyrics.
+
+  Older Chromecasts are slow: only `transform` and `opacity` move, and one word
+  at a time is repainted. Sizes are for 1280 x 720, in tenths of a rem.
+-->
+<script src="https://www.gstatic.com/cast/sdk/libs/caf_receiver/v3/cast_receiver_framework.js"></script>
+<style>
+html { font-size: calc(100vw / 128); }
+* { box-sizing: border-box; }
+body { margin: 0; width: 100vw; height: 100vh; overflow: hidden; color: #fff; font-family: Inter, Roboto, system-ui, sans-serif;
+  background: radial-gradient(circle at 0 70%, rgba(94,11,28,.8), transparent 60%), radial-gradient(circle at 100% 0, rgba(201,44,72,.8), transparent 55%), #8E1830; }
+[hidden] { display: none !important; }
+#welcome { position: absolute; top: 0; right: 0; bottom: 0; left: 0; display: flex; flex-direction: column; align-items: center; justify-content: center; }
+#welcome b { font-size: 7.2rem; letter-spacing: -.02em; }
+#welcome span { font-size: 3rem; margin-top: 1.4rem; }
+#words { position: absolute; left: 6.4rem; right: 6.4rem; top: 4.4rem; height: 52.8rem; overflow: hidden; }
+.karaoke #words { text-align: center; }
+.lyrics #words { left: 48rem; right: 5rem; }
+#track { transition: transform .45s cubic-bezier(.2,.7,.3,1); will-change: transform; }
+.line { padding-bottom: 3.4rem; font-weight: 700; line-height: 1.16; letter-spacing: -.02em; opacity: 0; transform: scale(.82);
+  transition: opacity .35s, transform .35s; }
+.karaoke .line { font-size: 7.2rem; padding-bottom: 2.4rem; } .lyrics .line { font-size: 5.8rem; transform-origin: 0 50%; padding-bottom: 2.6rem; }
+.line.after { opacity: .6; } .line.now { opacity: 1; transform: none; } .lyrics .line.before { opacity: .55; }
+.label { font-size: 2.4rem; letter-spacing: 0; margin-bottom: .6rem; color: var(--tint); }
+.word { position: relative; display: inline-block; white-space: pre; }
+.sung { position: absolute; left: 0; top: 0; color: var(--tint); clip-path: inset(0 100% 0 0); }
+.lyrics .now .text, .lyrics .before .text, .whole.now .text { color: var(--tint); }
+#dots { position: absolute; left: 0; right: 0; top: 7rem; display: flex; justify-content: center; }
+.lyrics #dots { left: 48rem; justify-content: flex-start; }
+#dots i { width: 1.8rem; height: 1.8rem; margin: 0 .8rem; border-radius: 50%; background: #fff; opacity: .3; } #dots i.lit { opacity: 1; }
+#note { position: absolute; left: 48rem; right: 6.4rem; top: 20rem; font-size: 4.4rem; font-weight: 700; line-height: 1.25; }
+#record { position: absolute; left: -9rem; top: 8rem; width: 46rem; height: 46rem; border-radius: 50%; background: repeating-radial-gradient(circle, #171416 0, #171416 .45rem, #211c1f .5rem);
+  animation: turn 1.8s linear infinite; animation-play-state: paused; } .playing #record { animation-play-state: running; }
+#record img { position: absolute; left: 30%; top: 30%; width: 40%; height: 40%; border-radius: 50%; object-fit: cover; }
+@keyframes turn { to { transform: rotate(360deg); } }
+#foot { position: absolute; left: 6.4rem; right: 6.4rem; bottom: 4.4rem; }
+#bar { height: .6rem; border-radius: .3rem; background: rgba(255,255,255,.25); overflow: hidden; margin-bottom: 2.2rem; }
+#fill { height: 100%; background: #fff; transform-origin: 0 50%; transform: scaleX(0); }
+#about { display: flex; align-items: center; } #about > div { min-width: 0; }
+#cover { width: 7.2rem; height: 7.2rem; border-radius: 1.2rem; object-fit: cover; margin-right: 2rem; }
+#names { flex: 1; } #title { font-size: 2.8rem; font-weight: 700; } #artist, #side { font-size: 2.4rem; }
+#title, #artist, #next { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+#side { text-align: right; max-width: 48rem; margin-left: 3rem; } #vocals { font-weight: 600; }
+#paused { position: absolute; right: 6.4rem; top: 3rem; font-size: 2.4rem; font-weight: 600; }
+</style>
+</head>
+<body>
+<audio id="audio"></audio>
+<div id="welcome"><b>Listen</b><span>Play a song on your phone</span></div>
+<div id="song" hidden>
+  <div id="record"><img id="art" alt=""></div>
+  <div id="words"><div id="track"></div></div>
+  <div id="dots" hidden><i></i><i></i><i></i></div>
+  <div id="note"></div>
+  <div id="foot">
+    <div id="bar"><div id="fill"></div></div>
+    <div id="about"><img id="cover" alt=""><div id="names"><div id="title"></div><div id="artist"></div></div>
+      <div id="side"><div id="vocals"></div><div id="next"></div></div></div>
+  </div>
+  <div id="paused" hidden>Paused</div>
+</div>
+<script>
+(function () {
+  'use strict';
+  var NAMESPACE = 'urn:x-cast:com.vinylhelper.words';
+  var TINTS = ['#FFDA6E', '#96E2FF', '#BEF5AF', '#FFB3F1'];
+  var COUNT_IN = 3, BREAK = 2;
+  var $ = function (id) { return document.getElementById(id); };
+  var audio = $('audio'), track = $('track'), dots = $('dots');
+  var song = null, lines = [], focus = -1, waiting = null, lit = -1;
+
+  function el(tag, name, text) {
+    var e = document.createElement(tag);
+    e.className = name;
+    if (text !== undefined) e.textContent = text;
+    return e;
+  }
+
+  // `lines` holds, for each line: at, end, box, words: [{start, end, sung, part}]
+  function build() {
+    track.textContent = '';
+    lines = song.lines.map(function (line, i) {
+      var box = el('div', 'line');
+      box.style.setProperty('--tint', TINTS[line.singer % TINTS.length]);
+      if (line.label) box.appendChild(el('div', 'label', line.label));
+      var text = box.appendChild(el('div', 'text'));
+      var words = line.words.map(function (w, n) {
+        if (n) text.appendChild(document.createTextNode(' '));
+        if (!song.karaoke) { text.appendChild(document.createTextNode(w[0])); return null; }
+        var word = text.appendChild(el('span', 'word', w[0]));
+        var sung = word.appendChild(el('span', 'sung', w[0]));
+        return { start: w[1], end: w[2], sung: sung, part: 0 };
+      });
+      if (!line.words.length) text.textContent = line.text;
+      if (!song.karaoke || !line.words.length) { words = []; box.classList.add('whole'); }
+      track.appendChild(box);
+      return { at: line.at, end: line.end, box: box, words: words };
+    });
+    focus = -1; waiting = null; lit = -1;
+  }
+
+  function show(data) {
+    var same = song && song.karaoke === data.karaoke && JSON.stringify(song.lines) === JSON.stringify(data.lines);
+    song = data;
+    audio.volume = Math.max(0, Math.min(1, data.gain));
+    $('welcome').hidden = true;
+    $('song').hidden = false;
+    var none = !data.lines.length;
+    $('song').className = data.karaoke && !none ? 'karaoke' : 'lyrics';
+    $('record').hidden = data.karaoke && !none;
+    $('cover').hidden = !data.cover || !$('record').hidden;
+    ['art', 'cover'].forEach(function (id) {
+      var img = $(id);
+      if (!data.cover) img.removeAttribute('src');
+      else if (img.getAttribute('src') !== data.cover) img.src = data.cover;
+    });
+    $('art').hidden = !data.cover;
+    $('title').textContent = data.title;
+    $('artist').textContent = data.artist;
+    $('vocals').textContent = data.vocals;
+    $('next').textContent = data.next ? 'Up next: ' + data.next : '';
+    $('note').textContent = data.note;
+    if (!same) build();
+  }
+
+  // The same rules as Timeline.kt on the phone.
+  function at(t) {
+    var i = -1;
+    while (i + 1 < lines.length && lines[i + 1].at <= t) i++;
+    if (i + 1 >= lines.length) return [Math.max(i, 0), false, 0];
+    var wait = lines[i + 1].at - t, ended = i >= 0 ? lines[i].end : 0;
+    if (lines[i + 1].at - ended < BREAK || t < ended + 0.6) return [Math.max(i, 0), i < 0, 0];
+    return [i + 1, true, wait < COUNT_IN ? Math.floor(wait) + 1 : 0];
+  }
+
+  function fill(word, part) {
+    // whole percents: the TV has nothing to gain from repainting more often
+    part = Math.round(Math.max(0, Math.min(1, part)) * 100);
+    if (part === word.part) return;
+    word.part = part;
+    word.sung.style.clipPath = 'inset(0 ' + (100 - part) + '% 0 0)';
+  }
+
+  function moveTo(line, isWaiting) {
+    focus = line; waiting = isWaiting;
+    var rem = parseFloat(getComputedStyle(document.documentElement).fontSize);
+    var top = lines[line].box.offsetTop - (song.karaoke ? 9 : 12) * rem;
+    // a line the bottom edge would cut through waits its turn
+    var room = top + $('words').clientHeight;
+    lines.forEach(function (l, i) {
+      l.box.classList.toggle('before', i === line - 1 && !isWaiting);
+      l.box.classList.toggle('now', i === line);
+      l.box.classList.toggle('after', i > line && l.box.offsetTop + l.box.firstChild.offsetHeight + l.box.lastChild.offsetHeight <= room);
+      if (i !== line) l.words.forEach(function (w) { fill(w, i < line ? 1 : 0); });
+    });
+    track.style.transform = 'translateY(' + -top + 'px)';
+  }
+
+  function frame() {
+    requestAnimationFrame(frame);
+    if (!song) return;
+    var t = audio.currentTime;
+    if (audio.duration) $('fill').style.transform = 'scaleX(' + Math.round(t / audio.duration * 2000) / 2000 + ')';
+    if (!lines.length) { dots.hidden = true; return; }
+    var now = at(t);
+    if (now[0] !== focus || now[1] !== waiting) moveTo(now[0], now[1]);
+    lines[focus].words.forEach(function (w) {
+      fill(w, now[1] ? 0 : (t - w.start) / Math.max(w.end - w.start, 0.01));
+    });
+    if (now[2] !== lit) {
+      lit = now[2];
+      dots.hidden = !lit;
+      for (var n = 0; n < 3; n++) dots.children[n].className = n < lit ? 'lit' : '';
+    }
+  }
+
+  audio.addEventListener('playing', function () { document.body.classList.add('playing'); $('paused').hidden = true; });
+  audio.addEventListener('pause', function () { document.body.classList.remove('playing'); $('paused').hidden = audio.ended; });
+
+  var context = cast.framework.CastReceiverContext.getInstance();
+  var player = context.getPlayerManager();
+  player.setMessageInterceptor(cast.framework.messages.MessageType.LOAD, function (request) {
+    if (request.media && request.media.customData) show(request.media.customData);
+    return request;
+  });
+  context.addCustomMessageListener(NAMESPACE, function (event) { show(event.data); });
+  var options = new cast.framework.CastReceiverOptions();
+  options.mediaElement = audio;
+  options.skipPlayersLoad = true;             // plain audio files need neither of them
+  options.customNamespaces = {};
+  options.customNamespaces[NAMESPACE] = cast.framework.system.MessageType.JSON;
+  context.start(options);
+  frame();
+})();
+</script>
+</body>
+</html>
